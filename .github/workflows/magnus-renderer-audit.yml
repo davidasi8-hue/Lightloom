@@ -40,3 +40,16 @@ jobs:
           Get-FileHash $p -Algorithm SHA256
           Get-AuthenticodeSignature $p
           Get-MpComputerStatus -ErrorAction SilentlyContinue
+      - name: Security scan
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $p = (Resolve-Path "source/target/x86_64-pc-windows-msvc/release/lightloom-renderer.exe").Path
+          Update-MpSignature
+          Get-MpComputerStatus
+          Start-MpScan -ScanType CustomScan -ScanPath $p
+          Get-MpThreatDetection | Format-List
+          if (-not (Test-Path $p)) {
+            throw "Renderer removed during security scan."
+          }
+          Get-FileHash $p -Algorithm SHA256
