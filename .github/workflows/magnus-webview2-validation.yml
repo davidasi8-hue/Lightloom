@@ -289,10 +289,21 @@ jobs:
                       settings.AreDefaultScriptDialogsEnabled = false;
                       settings.AreDefaultContextMenusEnabled = false;
                       settings.IsStatusBarEnabled = false;
+                      const string effectUri = "https://magnus-renderer.invalid/effect.html";
+                      var pageBytes = Encoding.UTF8.GetBytes(effect.Page(options));
                       core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All,
                           CoreWebView2WebResourceRequestSourceKinds.All);
                       core.WebResourceRequested += (_, e) =>
+                      {
+                          if (e.ResourceContext == CoreWebView2WebResourceContext.Document &&
+                              e.Request.Method == "GET" && e.Request.Uri == effectUri)
+                          {
+                              e.Response = environment.CreateWebResourceResponse(new MemoryStream(pageBytes, writable: false),
+                                  200, "OK", "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store");
+                              return;
+                          }
                           e.Response = environment.CreateWebResourceResponse(null, 403, "Blocked", "");
+                      };
                       core.NewWindowRequested += (_, e) => e.Handled = true;
                       core.FrameNavigationStarting += (_, e) => e.Cancel = true;
                       core.LaunchingExternalUriScheme += (_, e) => e.Cancel = true;
@@ -301,8 +312,8 @@ jobs:
                       bool initialPage = true;
                       core.NavigationStarting += (_, e) =>
                       {
-                          e.Cancel = !initialPage || e.Uri != "about:blank";
-                          initialPage = false;
+                          e.Cancel = !initialPage || e.Uri != effectUri;
+                          if (!e.Cancel) initialPage = false;
                       };
                       var loaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                       core.NavigationCompleted += (_, e) =>
@@ -310,7 +321,7 @@ jobs:
                           if (e.IsSuccess) loaded.TrySetResult();
                           else loaded.TrySetException(new InvalidOperationException("Effect load failed: " + e.WebErrorStatus));
                       };
-                      core.NavigateToString(effect.Page(options));
+                      core.Navigate(effectUri);
                       await loaded.Task.WaitAsync(TimeSpan.FromSeconds(10), stop.Token);
           
                       using var ring = new FrameRing(options.RingPath);
@@ -873,7 +884,7 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          dotnet publish candidate/MagnusRenderer.csproj -c Release --self-contained true -p:RestoreLockedMode=true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=false -o renderer-build
+          dotnet publish candidate/MagnusRenderer.csproj -c Release --self-contained true -p:RestoreLockedMode=true -p:ContinuousIntegrationBuild=true -p:DebugType=None -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=false -o renderer-build
           dotnet run --project candidate/tests/FrameRing.Tests.csproj -c Release
       - name: Verify Defender results and run effects in isolated Windows
         shell: pwsh
@@ -882,3 +893,4 @@ jobs:
           git worktree add --detach $source f8de102630acccf0a8cd205fb1eb186c0b987f7a
           if ($LASTEXITCODE -ne 0) { throw 'Could not find the pinned upstream source.' }
           & candidate/tests/WindowsSmoke.ps1 -RendererDirectory renderer-build -EffectDirectory (Join-Path $source 'effects')
+          Get-Content -LiteralPath renderer-build/SHA256SUMS.txt
