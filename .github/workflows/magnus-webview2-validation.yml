@@ -1,0 +1,884 @@
+name: Validate Magnus WebView2 renderer
+
+on:
+  push:
+    branches: [magnus-webview2-validation]
+    paths: [.github/workflows/magnus-webview2-validation.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: 8.0.428
+      - name: Prepare the renderer source
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path candidate/src,candidate/tests -Force | Out-Null
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>WinExe</OutputType>
+              <TargetFramework>net8.0-windows</TargetFramework>
+              <UseWindowsForms>true</UseWindowsForms>
+              <EnableWindowsTargeting>true</EnableWindowsTargeting>
+              <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+              <Nullable>enable</Nullable>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+              <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+              <AssemblyName>MagnusRenderer</AssemblyName>
+              <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+            </PropertyGroup>
+            <ItemGroup>
+              <Compile Remove="tests/**/*.cs" />
+              <PackageReference Include="Microsoft.Web.WebView2" Version="[1.0.4314.35]" />
+              <EmbeddedResource Include="src/bridge.js" LogicalName="MagnusRenderer.bridge.js" />
+              <EmbeddedResource Include="src/effects.json" LogicalName="MagnusRenderer.effects.json" />
+            </ItemGroup>
+            <Target Name="RemoveUnusedWpfReference" BeforeTargets="ResolveAssemblyReferences">
+              <ItemGroup>
+                <Reference Remove="@(Reference->WithMetadataValue('Filename', 'Microsoft.Web.WebView2.Wpf'))" />
+              </ItemGroup>
+            </Target>
+          </Project>
+          '@ | Set-Content -Encoding utf8 -LiteralPath 'candidate/MagnusRenderer.csproj'
+          @'
+          {
+            "version": 1,
+            "dependencies": {
+              "net8.0-windows7.0": {
+                "Microsoft.NET.ILLink.Tasks": {
+                  "type": "Direct",
+                  "requested": "[8.0.34, )",
+                  "resolved": "8.0.34",
+                  "contentHash": "AoMGwI/388svzARQ2NYC25vFOQGcf13FgQWv61TwPAdPUMOejXpQxBQHrQpXfqM7vqxxj1E3SAkX/OkE2cuChw=="
+                },
+                "Microsoft.Web.WebView2": {
+                  "type": "Direct",
+                  "requested": "[1.0.4314.35, 1.0.4314.35]",
+                  "resolved": "1.0.4314.35",
+                  "contentHash": "x5MFf2W03xueU1mMNvivXfHSsQ+ODo7vJ36qw/dLtU5Gs+8d7+7N7zzmNNDoT3ffosmcvZNBtUnlzyiDUuBkSQ=="
+                }
+              },
+              "net8.0-windows7.0/win-x64": {
+                "Microsoft.Web.WebView2": {
+                  "type": "Direct",
+                  "requested": "[1.0.4314.35, 1.0.4314.35]",
+                  "resolved": "1.0.4314.35",
+                  "contentHash": "x5MFf2W03xueU1mMNvivXfHSsQ+ODo7vJ36qw/dLtU5Gs+8d7+7N7zzmNNDoT3ffosmcvZNBtUnlzyiDUuBkSQ=="
+                }
+              }
+            }
+          }
+          '@ | Set-Content -Encoding utf8 -LiteralPath 'candidate/packages.lock.json'
+          @'
+          # Magnus WebView2 renderer
+          
+          Independent Windows renderer for the nine selected built-in effects from Lightloom v0.1.0. It uses the installed Microsoft Edge WebView2 runtime and Lightloom's documented 320×200 BGRA frame format. Lightloom still owns the MSI plugin, layout, playlists, preset parameters, timing and startup.
+          
+          The source is GPL-3.0-or-later, with the full license in the parent repository. The renderer accepts only nine hash-pinned HTML effects from upstream commit f8de102630acccf0a8cd205fb1eb186c0b987f7a. It disables host objects and web messages, denies permissions and navigation outside its initial document, and denies network resources. Device access remains in the Lightloom daemon.
+          
+          ## Validation status
+          
+          - Cross-compiled for Windows x64 with .NET SDK 8.0.428 and WebView2 SDK 1.0.4314.35.
+          - Verified the C# frame writer against Lightloom's format, including BGRA ordering, the sequence and all three slots.
+          - Rendered 61 frames for every original effect with the owner's preset values using isolated Chromium with the browser sandbox enabled. This verified the JavaScript bridge and the original effects, including Shader Waves via WebGL.
+          - Intended for isolated Windows and Defender validation before any deployment to Magnus. The Chromium test does not verify Windows WebView2 behavior or full-cycle timing. The candidate has no Authenticode signature.
+          
+          The Windows test scans the new candidate on an isolated runner before executing any effects. Keep the original quarantine in place. No migration or installer is included.
+          '@ | Set-Content -Encoding utf8 -LiteralPath 'candidate/README.md'
+          @'
+          // SPDX-License-Identifier: GPL-3.0-or-later
+          using System.Collections.Concurrent;
+          using System.Diagnostics;
+          using System.Globalization;
+          using System.Reflection;
+          using System.Security.Cryptography;
+          using System.Text;
+          using System.Text.Json;
+          using System.Text.RegularExpressions;
+          using Microsoft.Web.WebView2.Core;
+          using Microsoft.Web.WebView2.WinForms;
+          
+          namespace MagnusRenderer;
+          
+          internal static class Program
+          {
+              [STAThread]
+              private static int Main(string[] args)
+              {
+                  try
+                  {
+                      var options = Options.Parse(args);
+                      var effect = Effect.Load(options.EffectPath);
+                      ApplicationConfiguration.Initialize();
+                      using var renderer = new Renderer(options, effect);
+                      Application.Run(renderer);
+                      return renderer.ExitCode;
+                  }
+                  catch (Exception ex)
+                  {
+                      Console.Error.WriteLine(ex.Message);
+                      return 1;
+                  }
+              }
+          }
+          
+          internal sealed class Options
+          {
+              internal string EffectPath { get; private set; } = "";
+              internal string RingPath { get; private set; } = "";
+              internal int Fps { get; private set; } = 30;
+              internal int? Frames { get; private set; }
+              internal Dictionary<string, string> Properties { get; } = new(StringComparer.Ordinal);
+          
+              internal static Options Parse(string[] args)
+              {
+                  var options = new Options();
+                  for (int i = 0; i < args.Length; i++)
+                  {
+                      string flag = args[i];
+                      if (flag is "--serve" or "--software-compositing") continue;
+                      if (++i >= args.Length) throw new ArgumentException("Missing value for " + flag);
+                      string value = args[i];
+                      switch (flag)
+                      {
+                          case "--effect": options.EffectPath = Path.GetFullPath(value); break;
+                          case "--out": options.RingPath = Path.GetFullPath(value); break;
+                          // Lightloom supplies these CEF-specific paths. WebView2 has its own profile.
+                          case "--cef-cache": case "--cef-log": case "--stats": break;
+                          case "--fps": options.Fps = Math.Clamp(int.Parse(value, CultureInfo.InvariantCulture), 1, 60); break;
+                          case "--frames": options.Frames = Math.Clamp(int.Parse(value, CultureInfo.InvariantCulture), 1, 18000); break;
+                          case "--prop":
+                              int equals = value.IndexOf('=');
+                              if (equals < 1) throw new ArgumentException("Invalid effect property.");
+                              options.Properties[value[..equals]] = value[(equals + 1)..];
+                              break;
+                          default: throw new ArgumentException("Unsupported renderer argument: " + flag);
+                      }
+                  }
+                  if (options.EffectPath.Length == 0 || options.RingPath.Length == 0)
+                      throw new ArgumentException("--effect and --out are required.");
+                  if (Path.GetExtension(options.RingPath) != ".shm")
+                      throw new ArgumentException("The output must be a new Lightloom frame file.");
+                  return options;
+              }
+          }
+          
+          internal sealed record Effect(string Html, JsonElement Controls, bool NeedsWebGl)
+          {
+              internal static string Resource(string name)
+              {
+                  using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("MagnusRenderer." + name);
+                  using var reader = new StreamReader(stream ?? throw new InvalidOperationException("Resource missing."));
+                  return reader.ReadToEnd();
+              }
+          
+              internal static Effect Load(string path)
+              {
+                  var name = Path.GetFileName(path);
+                  using var catalog = JsonDocument.Parse(Resource("effects.json"));
+                  if (!catalog.RootElement.TryGetProperty(name, out var effect))
+                      throw new InvalidOperationException("Only the nine verified Magnus lighting effects are supported.");
+                  if (new FileInfo(path).Length > 32768) throw new InvalidDataException("Unexpected effect size.");
+                  string html = File.ReadAllText(path, new UTF8Encoding(false, true)).Replace("\r\n", "\n");
+                  var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(html)));
+                  if (!string.Equals(digest, effect.GetProperty("sha256").GetString(), StringComparison.OrdinalIgnoreCase))
+                      throw new InvalidDataException("The effect differs from the verified Lightloom release.");
+                  return new Effect(html, effect.GetProperty("controls").Clone(), name == "shader-waves.html");
+              }
+          
+              internal object? Coerce(string name, string value)
+              {
+                  if (!Controls.TryGetProperty(name, out var control)) return null;
+                  switch (control.GetProperty("type").GetString())
+                  {
+                      case "color":
+                          return Regex.IsMatch(value, "\\A#[a-fA-F0-9]{6}\\z") ? value : null;
+                      case "combobox":
+                          return control.GetProperty("choices").EnumerateArray().Any(choice => choice.GetString() == value)
+                              ? value : null;
+                      case "boolean":
+                          return bool.TryParse(value, out bool flag) ? flag :
+                              value == "1" ? true : value == "0" ? false : null;
+                      case "hue": case "number":
+                          return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number)
+                              && double.IsFinite(number)
+                              ? Math.Clamp(number, control.GetProperty("min").GetDouble(), control.GetProperty("max").GetDouble())
+                              : null;
+                      default: return null;
+                  }
+              }
+          
+              internal string Page(Options options)
+              {
+                  var values = Controls.EnumerateObject()
+                      .ToDictionary(control => control.Name, control => (object?)control.Value.GetProperty("default"));
+                  foreach (var (name, raw) in options.Properties)
+                  {
+                      object? value = Coerce(name, raw);
+                      if (value is not null) values[name] = value;
+                  }
+                  string script = Resource("bridge.js").Replace("__MAGNUS_INITIAL_VALUES__", JsonSerializer.Serialize(values))
+                      .Replace("__MAGNUS_NEEDS_WEBGL__", NeedsWebGl ? "true" : "false");
+                  // The pinned effects are self-contained. No assets or network requests are needed.
+                  const string policy = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; "
+                      + "script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">";
+                  int head = Html.IndexOf("<head>", StringComparison.Ordinal) + "<head>".Length;
+                  return Html.Insert(head, policy + "<script>" + script + "</script>");
+              }
+          }
+          
+          internal sealed class Renderer : Form
+          {
+              private readonly Options options;
+              private readonly Effect effect;
+              private readonly WebView2 web = new() { Dock = DockStyle.Fill };
+              private readonly CancellationTokenSource stop = new();
+              private readonly ConcurrentDictionary<string, object> pending = new(StringComparer.Ordinal);
+              private int fps;
+              private bool daemonClosed;
+              internal int ExitCode { get; private set; } = 1;
+          
+              internal Renderer(Options options, Effect effect)
+              {
+                  this.options = options;
+                  this.effect = effect;
+                  fps = options.Fps;
+                  ShowInTaskbar = false;
+                  StartPosition = FormStartPosition.Manual;
+                  FormBorderStyle = FormBorderStyle.None;
+                  Location = new Point(SystemInformation.VirtualScreen.Left - FrameRing.Width - 12,
+                      SystemInformation.VirtualScreen.Top);
+                  ClientSize = new Size(FrameRing.Width, FrameRing.Height);
+                  Controls.Add(web);
+                  Shown += async (_, _) => await Render();
+                  FormClosing += (_, _) => stop.Cancel();
+              }
+          
+              protected override bool ShowWithoutActivation => true;
+          
+              private async Task Render()
+              {
+                  try
+                  {
+                      if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")) ||
+                          !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER")))
+                          throw new InvalidOperationException("Externally overridden WebView2 runtime settings are unsupported.");
+                      var profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                          "MagnusRenderer", "WebView2");
+                      var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: profile)
+                          .WaitAsync(TimeSpan.FromSeconds(15), stop.Token);
+                      await web.EnsureCoreWebView2Async(environment).WaitAsync(TimeSpan.FromSeconds(15), stop.Token);
+                      var core = web.CoreWebView2;
+                      var settings = core.Settings;
+                      settings.AreHostObjectsAllowed = false;
+                      settings.IsWebMessageEnabled = false;
+                      settings.AreDevToolsEnabled = false;
+                      settings.AreDefaultScriptDialogsEnabled = false;
+                      settings.AreDefaultContextMenusEnabled = false;
+                      settings.IsStatusBarEnabled = false;
+                      core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All,
+                          CoreWebView2WebResourceRequestSourceKinds.All);
+                      core.WebResourceRequested += (_, e) =>
+                          e.Response = environment.CreateWebResourceResponse(null, 403, "Blocked", "");
+                      core.NewWindowRequested += (_, e) => e.Handled = true;
+                      core.FrameNavigationStarting += (_, e) => e.Cancel = true;
+                      core.LaunchingExternalUriScheme += (_, e) => e.Cancel = true;
+                      core.DownloadStarting += (_, e) => e.Cancel = true;
+                      core.PermissionRequested += (_, e) => e.State = CoreWebView2PermissionState.Deny;
+                      bool initialPage = true;
+                      core.NavigationStarting += (_, e) =>
+                      {
+                          e.Cancel = !initialPage || e.Uri != "about:blank";
+                          initialPage = false;
+                      };
+                      var loaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                      core.NavigationCompleted += (_, e) =>
+                      {
+                          if (e.IsSuccess) loaded.TrySetResult();
+                          else loaded.TrySetException(new InvalidOperationException("Effect load failed: " + e.WebErrorStatus));
+                      };
+                      core.NavigateToString(effect.Page(options));
+                      await loaded.Task.WaitAsync(TimeSpan.FromSeconds(10), stop.Token);
+          
+                      using var ring = new FrameRing(options.RingPath);
+                      if (options.Frames is null) _ = Task.Run(ReadControls);
+                      var elapsed = Stopwatch.StartNew();
+                      double next = 0;
+                      while (!stop.IsCancellationRequested && !Volatile.Read(ref daemonClosed))
+                      {
+                          var remaining = next - elapsed.Elapsed.TotalMilliseconds;
+                          if (remaining >= 1) await Task.Delay(TimeSpan.FromMilliseconds(remaining), stop.Token);
+                          await ApplyPending(core);
+                          string now = elapsed.Elapsed.TotalMilliseconds.ToString("R", CultureInfo.InvariantCulture);
+                          string json = await core.ExecuteScriptAsync("window.magnusRenderer.captureFrame(" + now + ")")
+                              .WaitAsync(TimeSpan.FromSeconds(3), stop.Token);
+                          string? data = JsonSerializer.Deserialize<string>(json);
+                          if (data is null || data.Length != ((FrameRing.Bytes + 2) / 3) * 4)
+                              throw new InvalidDataException("The effect returned an invalid frame.");
+                          long sequence = ring.Publish(Convert.FromBase64String(data));
+                          if (sequence == options.Frames) break;
+                          next += 1000.0 / Volatile.Read(ref fps);
+                          if (next < elapsed.Elapsed.TotalMilliseconds) next = elapsed.Elapsed.TotalMilliseconds;
+                      }
+                      ExitCode = 0;
+                  }
+                  catch (OperationCanceledException) when (stop.IsCancellationRequested) { ExitCode = 0; }
+                  catch (Exception ex) { Console.Error.WriteLine(ex.Message); }
+                  finally { Close(); }
+              }
+          
+              private async Task ApplyPending(CoreWebView2 core)
+              {
+                  if (pending.IsEmpty) return;
+                  var values = new Dictionary<string, object>();
+                  foreach (var key in pending.Keys)
+                      if (pending.TryRemove(key, out var value)) values[key] = value;
+                  if (values.Count > 0)
+                      await core.ExecuteScriptAsync("window.magnusRenderer.apply(" + JsonSerializer.Serialize(values) + ")")
+                          .WaitAsync(TimeSpan.FromSeconds(3), stop.Token);
+              }
+          
+              private async Task ReadControls()
+              {
+                  try
+                  {
+                      while (await Console.In.ReadLineAsync(stop.Token) is string line)
+                      {
+                          if (line.Length is 0 or > 524288) continue;
+                          try
+                          {
+                              using var command = JsonDocument.Parse(line);
+                              var payload = command.RootElement;
+                              if (payload.ValueKind != JsonValueKind.Object ||
+                                  !payload.TryGetProperty("cmd", out var verb) || verb.ValueKind != JsonValueKind.String) continue;
+                              if (verb.GetString() == "quit") break;
+                              if (verb.GetString() == "fps" && payload.TryGetProperty("value", out var newFps)
+                                  && newFps.ValueKind == JsonValueKind.Number && newFps.TryGetInt32(out int rate))
+                                  Volatile.Write(ref fps, Math.Clamp(rate, 1, 60));
+                              if (verb.GetString() != "set" || !payload.TryGetProperty("values", out var values)
+                                  || values.ValueKind != JsonValueKind.Object) continue;
+                              foreach (var property in values.EnumerateObject())
+                              {
+                                  var value = effect.Coerce(property.Name, property.Value.ToString());
+                                  if (value is not null) pending[property.Name] = value;
+                              }
+                          }
+                          catch (JsonException) { /* A single malformed frame command is ignored. */ }
+                      }
+                  }
+                  catch (OperationCanceledException) { }
+                  catch (IOException) { }
+                  finally { Volatile.Write(ref daemonClosed, true); }
+              }
+          }
+          '@ | Set-Content -Encoding utf8 -LiteralPath 'candidate/src/Program.cs'
+          @'
+          // SPDX-License-Identifier: GPL-3.0-or-later
+          using System.IO.MemoryMappedFiles;
+          
+          namespace MagnusRenderer;
+          
+          internal sealed unsafe class FrameRing : IDisposable
+          {
+              internal const int Width = 320, Height = 200, Bytes = Width * Height * 4;
+              private const int Header = 64, Slots = 3, RegionBytes = Header + Slots * Bytes;
+              private readonly MemoryMappedViewAccessor view;
+              private byte* pointer;
+              private long sequence;
+          
+              internal FrameRing(string filename)
+              {
+                  using var file = new FileStream(filename, FileMode.CreateNew, FileAccess.ReadWrite,
+                      FileShare.ReadWrite | FileShare.Delete);
+                  file.SetLength(RegionBytes);
+                  using var mapping = MemoryMappedFile.CreateFromFile(file, null, RegionBytes,
+                      MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, true);
+                  view = mapping.CreateViewAccessor(0, RegionBytes, MemoryMappedFileAccess.ReadWrite);
+                  view.SafeMemoryMappedViewHandle.AcquirePointer(ref pointer);
+                  pointer += view.PointerOffset;
+                  *(int*)(pointer + 4) = 1;
+                  *(int*)(pointer + 8) = Width;
+                  *(int*)(pointer + 12) = Height;
+                  // Publish the magic after the dimensions are initialized.
+                  Volatile.Write(ref *(int*)pointer, 0x52464448);
+              }
+          
+              internal long Publish(ReadOnlySpan<byte> rgba)
+              {
+                  if (rgba.Length != Bytes) throw new ArgumentException("Unexpected frame length.");
+                  var slot = (int)(sequence % Slots);
+                  ref var generation = ref *(long*)(pointer + 24 + slot * 8);
+                  Interlocked.Increment(ref generation);
+                  var pixels = new Span<byte>(pointer + Header + slot * Bytes, Bytes);
+                  for (int i = 0; i < rgba.Length; i += 4)
+                  {
+                      pixels[i] = rgba[i + 2];
+                      pixels[i + 1] = rgba[i + 1];
+                      pixels[i + 2] = rgba[i];
+                      pixels[i + 3] = rgba[i + 3];
+                  }
+                  Volatile.Write(ref generation, generation + 1);
+                  Volatile.Write(ref *(long*)(pointer + 16), ++sequence);
+                  return sequence;
+              }
+          
+              public void Dispose()
+              {
+                  view.SafeMemoryMappedViewHandle.ReleasePointer();
+                  view.Dispose();
+              }
+          }
+          '@ | Set-Content -Encoding utf8 -LiteralPath 'candidate/src/FrameRing.cs'
+          @'
+          /* SPDX-License-Identifier: GPL-3.0-or-later */
+          (() => {
+            "use strict";
+            const callbacks = new Map();
+            let nextId = 0;
+            window.requestAnimationFrame = callback => {
+              const id = ++nextId;
+              callbacks.set(id, callback);
+              return id;
+            };
+            window.cancelAnimationFrame = id => callbacks.delete(id);
+          
+            let hasWebGl = false;
+            const getContext = HTMLCanvasElement.prototype.getContext;
+            HTMLCanvasElement.prototype.getContext = function (type, options) {
+              if (type === "webgl" || type === "webgl2" || type === "experimental-webgl") {
+                const context = getContext.call(this, type, { ...options, preserveDrawingBuffer: true });
+                hasWebGl ||= context !== null;
+                return context;
+              }
+              return getContext.call(this, type, options);
+            };
+          
+            function apply(values) {
+              Object.assign(window, values);
+              for (const name of Object.keys(values)) {
+                const hook = window["on" + name + "Changed"];
+                if (typeof hook === "function") hook();
+              }
+            }
+          
+            const initialValues = __MAGNUS_INITIAL_VALUES__;
+            Object.assign(window, initialValues);
+            window.addEventListener("DOMContentLoaded", () => {
+              apply(initialValues);
+              if (typeof window.onEngineReady === "function") window.onEngineReady();
+            }, { once: true });
+          
+            let capture = null;
+            let origin = null;
+            let pageError = false;
+            window.addEventListener("error", () => { pageError = true; });
+            window.magnusRenderer = Object.freeze({
+              apply,
+              captureFrame(timestamp) {
+                if (pageError) throw new Error("The lighting effect reported a script error.");
+                const source = document.getElementById("exCanvas");
+                if (!(source instanceof HTMLCanvasElement) || source.width !== 320 || source.height !== 200) {
+                  throw new Error("The effect did not provide the expected canvas.");
+                }
+                if (__MAGNUS_NEEDS_WEBGL__ && !hasWebGl) throw new Error("WebGL is required by Shader Waves.");
+                origin ??= timestamp;
+                // One animation tick per requested frame, including for an offscreen window.
+                for (const id of [...callbacks.keys()]) {
+                  const callback = callbacks.get(id);
+                  callbacks.delete(id);
+                  if (callback) callback(timestamp - origin);
+                }
+                if (!capture) {
+                  const buffer = document.createElement("canvas");
+                  buffer.width = source.width;
+                  buffer.height = source.height;
+                  capture = buffer.getContext("2d", { alpha: false, willReadFrequently: true });
+                }
+                capture.drawImage(source, 0, 0);
+                const pixels = capture.getImageData(0, 0, source.width, source.height).data;
+                let bytes = "";
+                for (let offset = 0; offset < pixels.length; offset += 8192) {
+                  bytes += String.fromCharCode(...pixels.subarray(offset, offset + 8192));
+                }
+                return btoa(bytes);
+              }
+            });
+          })();
+          '@ | Set-Content -Encoding utf8 -LiteralPath 'candidate/src/bridge.js'
+          @'
+          {
+            "solid-color.html": {
+              "sha256": "094c9e02aafc720eba8ece7bd9e55ef3549aa3e9913cbc241ed3d5d4b599baf4",
+              "controls": {
+                "color": {
+                  "type": "color",
+                  "default": "#009bde"
+                },
+                "breathe": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "period": {
+                  "type": "number",
+                  "default": 4,
+                  "min": 1,
+                  "max": 20
+                }
+              }
+            },
+            "aurora.html": {
+              "sha256": "500b8c101b0122e5cefe02bdfd9fdb40a2cf402c8760c8214c4031d3333ada48",
+              "controls": {
+                "hue": {
+                  "type": "hue",
+                  "default": 140,
+                  "min": 0,
+                  "max": 360
+                },
+                "speed": {
+                  "type": "number",
+                  "default": 20,
+                  "min": 1,
+                  "max": 100
+                },
+                "curtains": {
+                  "type": "number",
+                  "default": 3,
+                  "min": 1,
+                  "max": 6
+                }
+              }
+            },
+            "breathing.html": {
+              "sha256": "40895d2c09a85031480a0e60dd6b2f137c427bfb979669ba33bfcb41c29a53b7",
+              "controls": {
+                "colorA": {
+                  "type": "color",
+                  "default": "#ff0040"
+                },
+                "colorB": {
+                  "type": "color",
+                  "default": "#000000"
+                },
+                "period": {
+                  "type": "number",
+                  "default": 4,
+                  "min": 1,
+                  "max": 20
+                }
+              }
+            },
+            "conic-spin.html": {
+              "sha256": "2b0f01243f42efc060fbcf249c49d583bf96a7b36d01a5e71f2ad90080779078",
+              "controls": {
+                "speed": {
+                  "type": "number",
+                  "default": 30,
+                  "min": 1,
+                  "max": 100
+                },
+                "reverse": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "saturation": {
+                  "type": "number",
+                  "default": 100,
+                  "min": 0,
+                  "max": 100
+                }
+              }
+            },
+            "fire.html": {
+              "sha256": "9909818ae26278a14a73e1ed676a2018233f6d3c8ca233eda5d8a6802d914fd6",
+              "controls": {
+                "flame": {
+                  "type": "combobox",
+                  "default": "Fire",
+                  "choices": [
+                    "Fire",
+                    "Blue",
+                    "Green"
+                  ]
+                },
+                "intensity": {
+                  "type": "number",
+                  "default": 80,
+                  "min": 10,
+                  "max": 100
+                },
+                "cooling": {
+                  "type": "number",
+                  "default": 5,
+                  "min": 1,
+                  "max": 20
+                }
+              }
+            },
+            "plasma.html": {
+              "sha256": "9242955114171ecb09b6139d66cef546f34b42f28085adb0cd42c92f2744bbc1",
+              "controls": {
+                "speed": {
+                  "type": "number",
+                  "default": 30,
+                  "min": 1,
+                  "max": 100
+                },
+                "scale": {
+                  "type": "number",
+                  "default": 60,
+                  "min": 10,
+                  "max": 200
+                },
+                "palette": {
+                  "type": "combobox",
+                  "default": "Rainbow",
+                  "choices": [
+                    "Rainbow",
+                    "Ocean",
+                    "Lava"
+                  ]
+                }
+              }
+            },
+            "rainbow-wave.html": {
+              "sha256": "62cecd0528c22adf51a8540f4a6ff0dbc07da3025b190eb948203a4117ceb02a",
+              "controls": {
+                "speed": {
+                  "type": "number",
+                  "default": 20,
+                  "min": 1,
+                  "max": 100
+                },
+                "direction": {
+                  "type": "combobox",
+                  "default": "Right",
+                  "choices": [
+                    "Right",
+                    "Left",
+                    "Down",
+                    "Up"
+                  ]
+                },
+                "spread": {
+                  "type": "number",
+                  "default": 100,
+                  "min": 10,
+                  "max": 400
+                },
+                "saturation": {
+                  "type": "number",
+                  "default": 100,
+                  "min": 0,
+                  "max": 100
+                }
+              }
+            },
+            "shader-waves.html": {
+              "sha256": "ffb85c34bb6a6b4cab1f5a39284617dc283bad0f76470393dbceb2395e2aba9c",
+              "controls": {
+                "hue": {
+                  "type": "hue",
+                  "default": 200,
+                  "min": 0,
+                  "max": 360
+                },
+                "speed": {
+                  "type": "number",
+                  "default": 25,
+                  "min": 1,
+                  "max": 100
+                },
+                "spread": {
+                  "type": "number",
+                  "default": 30,
+                  "min": 0,
+                  "max": 100
+                }
+              }
+            },
+            "starfield.html": {
+              "sha256": "bd3b544fa2d67c50e7f3fa883f1e0720854dcc1405b6d47c7851fb59f3259fa2",
+              "controls": {
+                "starColor": {
+                  "type": "color",
+                  "default": "#ffffff"
+                },
+                "speed": {
+                  "type": "number",
+                  "default": 35,
+                  "min": 1,
+                  "max": 100
+                },
+                "stars": {
+                  "type": "number",
+                  "default": 160,
+                  "min": 20,
+                  "max": 400
+                }
+              }
+            }
+          }
+          '@ | Set-Content -Encoding utf8 -LiteralPath 'candidate/src/effects.json'
+          @'
+          # SPDX-License-Identifier: GPL-3.0-or-later
+          param(
+              [Parameter(Mandatory)][string] $RendererDirectory,
+              [Parameter(Mandatory)][string] $EffectDirectory
+          )
+          $ErrorActionPreference = 'Stop'
+          $rendererDir = (Resolve-Path -LiteralPath $RendererDirectory).Path
+          $effectsDir = (Resolve-Path -LiteralPath $EffectDirectory).Path
+          $exe = Join-Path $rendererDir 'MagnusRenderer.exe'
+          $start = Get-Date
+          Update-MpSignature
+          $status = Get-MpComputerStatus
+          if (-not $status.AntivirusEnabled -or $status.DefenderSignaturesOutOfDate) {
+              throw 'Defender must be enabled and up-to-date on the isolated test runner.'
+          }
+          $status | Select-Object AMRunningMode, AntivirusEnabled, RealTimeProtectionEnabled, AntivirusSignatureVersion
+          Start-MpScan -ScanType CustomScan -ScanPath $rendererDir
+          $matches = @(Get-MpThreatDetection | Where-Object {
+              $_.InitialDetectionTime -ge $start -and
+              ($_.Resources -join ' ') -match [regex]::Escape($rendererDir)
+          })
+          if ($matches.Count) {
+              $matches | Format-List ThreatID, ActionSuccess, Resources
+              throw 'Defender detected a file in the renderer build.'
+          }
+          if (-not (Test-Path -LiteralPath $exe)) { throw 'Renderer build is missing after scan.' }
+          Get-ChildItem -LiteralPath $rendererDir -Recurse -File |
+              ForEach-Object { Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256 } |
+              ForEach-Object { '{0}  {1}' -f $_.Hash, $_.Path.Substring($rendererDir.Length + 1) } |
+              Set-Content -LiteralPath (Join-Path $rendererDir 'SHA256SUMS.txt')
+          
+          $catalog = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../src/effects.json') -Raw | ConvertFrom-Json
+          $frameDir = Join-Path ([System.IO.Path]::GetTempPath()) ('magnus-webview2-test-' + [guid]::NewGuid().ToString('N'))
+          [void](New-Item -ItemType Directory -Path $frameDir)
+          try {
+              foreach ($asset in $catalog.PSObject.Properties.Name) {
+                  $output = Join-Path $frameDir ([System.IO.Path]::GetFileNameWithoutExtension($asset) + '.shm')
+                  $info = [System.Diagnostics.ProcessStartInfo]::new($exe)
+                  $info.UseShellExecute = $false
+                  $info.RedirectStandardError = $true
+                  foreach ($item in @('--effect', (Join-Path $effectsDir $asset), '--out', $output, '--frames', '120', '--fps', '30')) {
+                      $info.ArgumentList.Add($item)
+                  }
+                  if ($asset -eq 'solid-color.html') {
+                      foreach ($item in @('--prop', 'color=#00d1e0', '--prop', 'breathe=true', '--prop', 'period=4')) {
+                          $info.ArgumentList.Add($item)
+                      }
+                  }
+                  $process = [System.Diagnostics.Process]::Start($info)
+                  $errorRead = $process.StandardError.ReadToEndAsync()
+                  try {
+                      if (-not $process.WaitForExit(45000)) {
+                          $process.Kill($true)
+                          throw "WebView2 timed out for $asset."
+                      }
+                      if ($process.ExitCode -ne 0) { throw "$asset failed: $($errorRead.GetAwaiter().GetResult())" }
+                  } finally { $process.Dispose() }
+          
+                  $bytes = [System.IO.File]::ReadAllBytes($output)
+                  if ($bytes.Length -ne 768064 -or [Text.Encoding]::ASCII.GetString($bytes, 0, 4) -ne 'HDFR' -or
+                      [BitConverter]::ToInt32($bytes, 4) -ne 1 -or [BitConverter]::ToInt32($bytes, 8) -ne 320 -or
+                      [BitConverter]::ToInt32($bytes, 12) -ne 200 -or [BitConverter]::ToInt64($bytes, 16) -ne 120) {
+                      throw "Invalid frame ring for $asset."
+                  }
+                  $hashes = @(0..2 | ForEach-Object {
+                      [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+                          [byte[]]$bytes[(64 + 256000 * $_)..(63 + 256000 * ($_ + 1))]))
+                  } | Select-Object -Unique)
+                  if ($hashes.Count -lt 2) { throw "Expected advancing frames for $asset." }
+                  Write-Host ("{0}: 120 frames, 320x200 BGRA, {1} distinct retained frames." -f $asset, $hashes.Count)
+              }
+          } finally {
+              Remove-Item -LiteralPath $frameDir -Force -Recurse
+          }
+          '@ | Set-Content -Encoding utf8 -LiteralPath 'candidate/tests/WindowsSmoke.ps1'
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net8.0</TargetFramework>
+              <Nullable>enable</Nullable>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+              <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+            </PropertyGroup>
+            <ItemGroup>
+              <Compile Include="../src/FrameRing.cs" Link="FrameRing.cs" />
+            </ItemGroup>
+          </Project>
+          '@ | Set-Content -Encoding utf8 -LiteralPath 'candidate/tests/FrameRing.Tests.csproj'
+          @'
+          // SPDX-License-Identifier: GPL-3.0-or-later
+          using System.Buffers.Binary;
+          using MagnusRenderer;
+          
+          var path = Path.Combine(Path.GetTempPath(), "magnus-test-" + Guid.NewGuid() + ".shm");
+          try
+          {
+              using (var ring = new FrameRing(path))
+              {
+                  var rgba = new byte[FrameRing.Bytes];
+                  for (int i = 1; i <= 9; i++)
+                  {
+                      rgba[0] = (byte)i;
+                      rgba[1] = 13;
+                      rgba[2] = 29;
+                      rgba[3] = 255;
+                      Require(ring.Publish(rgba) == i, "publish sequence");
+                      using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                      var header = new byte[64];
+                      input.ReadExactly(header);
+                      var slot = (i - 1) % 3;
+                      Require(header.AsSpan(0, 4).SequenceEqual("HDFR"u8), "magic");
+                      Require(BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4)) == 1, "version");
+                      Require(BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(8)) == 320, "width");
+                      Require(BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(12)) == 200, "height");
+                      Require(BinaryPrimitives.ReadInt64LittleEndian(header.AsSpan(16)) == i, "sequence bytes");
+                      Require(BinaryPrimitives.ReadInt64LittleEndian(header.AsSpan(24 + slot * 8))
+                          == 2 * ((i - 1) / 3 + 1), "generation");
+                      input.Position = 64 + slot * FrameRing.Bytes;
+                      var pixel = new byte[4];
+                      input.ReadExactly(pixel);
+                      Require(pixel.SequenceEqual(new byte[] { 29, 13, (byte)i, 255 }), "BGRA pixel");
+                  }
+              }
+              Console.WriteLine("Frame ring: 9 frames across three slot rotations, BGRA and generation verified.");
+          }
+          finally { File.Delete(path); }
+          return;
+          
+          static void Require(bool condition, string name)
+          {
+              if (!condition) throw new InvalidDataException("Invalid frame ring: " + name);
+          }
+          '@ | Set-Content -Encoding utf8 -LiteralPath 'candidate/tests/Program.cs'
+      - name: Build Windows candidate
+        shell: pwsh
+        run: |
+          dotnet restore candidate/MagnusRenderer.csproj --locked-mode
+          dotnet publish candidate/MagnusRenderer.csproj --no-restore -c Release --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=false -o renderer-build
+          dotnet run --project candidate/tests/FrameRing.Tests.csproj -c Release
+      - name: Verify Defender results and run effects in isolated Windows
+        shell: pwsh
+        run: |
+          $source = Join-Path $env:RUNNER_TEMP 'lightloom-source'
+          git worktree add --detach $source f8de102630acccf0a8cd205fb1eb186c0b987f7a
+          if ($LASTEXITCODE -ne 0) { throw 'Could not find the pinned upstream source.' }
+          & candidate/tests/WindowsSmoke.ps1 -RendererDirectory renderer-build -EffectDirectory (Join-Path $source 'effects')
