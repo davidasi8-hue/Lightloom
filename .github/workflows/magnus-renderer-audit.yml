@@ -1,0 +1,42 @@
+name: Magnus Renderer Audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: windows-2025
+    timeout-minutes: 45
+
+    steps:
+      - name: Fetch verified source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init source
+          cd source
+          git remote add origin https://github.com/MrMoraleDev/Lightloom.git
+          git fetch --depth=1 origin f8de102630acccf0a8cd205fb1eb186c0b987f7a
+          git checkout --detach FETCH_HEAD
+
+      - name: Build original renderer
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-pc-windows-msvc
+          cargo install --locked cargo-auditable@0.7.7
+          . crates/lightloom-renderer/tools/cef-env.sh
+          cargo auditable build --release --locked -p lightloom-renderer --features cef --target x86_64-pc-windows-msvc
+
+      - name: Inspect executable
+        shell: pwsh
+        run: |
+          $p = "source/target/x86_64-pc-windows-msvc/release/lightloom-renderer.exe"
+          Get-Item $p -ErrorAction Stop
+          Get-FileHash $p -Algorithm SHA256
+          Get-AuthenticodeSignature $p
+          Get-MpComputerStatus -ErrorAction SilentlyContinue
