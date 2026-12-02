@@ -894,3 +894,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not find the pinned upstream source.' }
           & candidate/tests/WindowsSmoke.ps1 -RendererDirectory renderer-build -EffectDirectory (Join-Path $source 'effects')
           Get-Content -LiteralPath renderer-build/SHA256SUMS.txt
+      - name: Keep the scanned build for verification
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: MagnusRenderer-Windows-x64-validated
+          path: renderer-build/
+          if-no-files-found: error
+          retention-days: 1
