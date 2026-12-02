@@ -872,8 +872,8 @@ jobs:
       - name: Build Windows candidate
         shell: pwsh
         run: |
-          dotnet restore candidate/MagnusRenderer.csproj --locked-mode
-          dotnet publish candidate/MagnusRenderer.csproj --no-restore -c Release --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=false -o renderer-build
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet publish candidate/MagnusRenderer.csproj -c Release --self-contained true -p:RestoreLockedMode=true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=false -o renderer-build
           dotnet run --project candidate/tests/FrameRing.Tests.csproj -c Release
       - name: Verify Defender results and run effects in isolated Windows
         shell: pwsh
